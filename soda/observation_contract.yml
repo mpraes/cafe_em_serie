@@ -1,0 +1,224 @@
+# Contrato Soda Core 4 da observação corrente.
+# Não é SodaCL. A verificação local não publica nada no Soda Cloud.
+# O filtro por run_id impede que uma observação antiga reprove a execução atual.
+# O check de row_count exige que essa execução exista: filtro vazio não passa.
+
+dataset: cafe_postgres/cofee_series/staging/coffee_price_observation
+
+variables:
+  RUN_ID:
+  EXPECTED_PRODUCT_NAME:
+  EXPECTED_BRAND:
+  EXPECTED_VARIANT:
+  EXPECTED_WEIGHT_G:
+  EXPECTED_SITE_NAME:
+  EXPECTED_PRODUCT_URL:
+  EXPECTED_PRICE_CONDITION:
+  CLOCK_SKEW_SECONDS:
+    default: 120
+  PRICE_CHANGE_WARN_RATIO:
+    default: 0
+
+filter: "run_id = '${var.RUN_ID}'::uuid"
+
+checks:
+  - row_count:
+      name: A execução tem exatamente uma observação
+      threshold:
+        must_be: 1
+  - schema:
+      name: Colunas e tipos da observação
+      allow_extra_columns: false
+  - failed_rows:
+      name: Coleta bem-sucedida tem os campos da oferta
+      qualifier: completeness
+      expression: >
+        collection_status = 'success' AND (
+          product_name IS NULL OR btrim(product_name) = ''
+          OR brand IS NULL OR btrim(brand) = ''
+          OR variant IS NULL OR btrim(variant) = ''
+          OR site_name IS NULL OR btrim(site_name) = ''
+          OR product_url IS NULL OR btrim(product_url) = ''
+          OR seller_name IS NULL OR btrim(seller_name) = ''
+          OR price IS NULL OR list_price IS NULL OR pix_price IS NULL
+          OR currency IS NULL OR btrim(currency) = ''
+          OR price_condition IS NULL OR btrim(price_condition) = ''
+          OR discount_percent IS NULL OR pix_discount_percent IS NULL
+          OR unit_quantity IS NULL
+          OR weight_g IS NULL
+          OR raw_price_text IS NULL OR btrim(raw_price_text) = ''
+          OR extraction_method IS NULL OR btrim(extraction_method) = ''
+          OR parser_version IS NULL OR btrim(parser_version) = ''
+          OR evidence_path IS NULL OR btrim(evidence_path) = ''
+          OR evidence_sha256 IS NULL OR btrim(evidence_sha256) = ''
+        )
+  - failed_rows:
+      name: Preços, peso, moeda e quantidade válidos na coleta bem-sucedida
+      qualifier: validity
+      expression: >
+        collection_status = 'success' AND (
+          price <= 0 OR list_price <= 0 OR pix_price <= 0
+          OR (subscription_reference_price IS NOT NULL AND subscription_reference_price <= 0)
+          OR weight_g <= 0 OR unit_quantity <> 1
+          OR currency <> 'BRL'
+          OR rating_value < 0 OR rating_value > 5 OR review_count < 0
+          OR discount_percent < 0 OR pix_discount_percent < 0
+          OR (subscription_extra_discount_percent IS NOT NULL AND subscription_extra_discount_percent < 0)
+        )
+  - failed_rows:
+      name: Identidade e condição de compra batem com o cadastro
+      qualifier: consistency
+      expression: >
+        collection_status = 'success' AND (
+          product_name IS DISTINCT FROM '${var.EXPECTED_PRODUCT_NAME}'
+          OR brand IS DISTINCT FROM '${var.EXPECTED_BRAND}'
+          OR variant IS DISTINCT FROM '${var.EXPECTED_VARIANT}'
+          OR weight_g IS DISTINCT FROM ${var.EXPECTED_WEIGHT_G}
+          OR site_name IS DISTINCT FROM '${var.EXPECTED_SITE_NAME}'
+          OR product_url IS DISTINCT FROM '${var.EXPECTED_PRODUCT_URL}'
+          OR price_condition IS DISTINCT FROM '${var.EXPECTED_PRICE_CONDITION}'
+          OR (rating_value IS NULL) <> (review_count IS NULL)
+          OR (
+            (subscription_reference_price IS NULL)::int
+            + (subscription_extra_discount_percent IS NULL)::int
+            + (CASE
+                WHEN subscription_offer_text IS NULL OR btrim(subscription_offer_text) = '' THEN 1
+                ELSE 0
+              END)
+          ) NOT IN (0, 3)
+          OR (
+            subscription_reference_price IS NOT NULL
+            AND subscription_reference_price IS DISTINCT FROM price
+          )
+        )
+  - failed_rows:
+      name: Pix e percentual exibido conferem com os preços de origem
+      qualifier: accuracy
+      expression: >
+        collection_status = 'success' AND (
+          pix_price IS DISTINCT FROM round(price * (100 - pix_discount_percent) / 100, 2)
+          OR discount_percent IS DISTINCT FROM round((list_price - price) / list_price * 100)::integer
+          OR position(price::text in raw_price_text) = 0
+          OR position(list_price::text in raw_price_text) = 0
+          OR evidence_sha256 !~ '^[0-9a-f]{64}$'
+        )
+  - failed_rows:
+      name: Horário da coleta não está no futuro
+      qualifier: timeliness
+      expression: >
+        collected_at > CURRENT_TIMESTAMP
+        + (${var.CLOCK_SKEW_SECONDS} * INTERVAL '1 second')
+  - metric:
+      name: Variacao grande da compra unica pede investigacao
+      qualifier: plausibility
+      query: |
+        SELECT COALESCE(MAX(flag), 0)
+        FROM (
+          SELECT CASE
+            WHEN ${var.PRICE_CHANGE_WARN_RATIO}::numeric <= 0 THEN 0
+            WHEN curr.price IS NULL OR prev.price IS NULL OR prev.price = 0 THEN 0
+            WHEN abs(curr.price - prev.price) / prev.price
+                 > ${var.PRICE_CHANGE_WARN_RATIO}::numeric THEN 1
+            ELSE 0
+          END AS flag
+          FROM staging.coffee_price_observation AS curr
+          LEFT JOIN LATERAL (
+            SELECT previous.price
+            FROM staging.coffee_price_observation AS previous
+            WHERE previous.quality_status = 'approved'
+              AND previous.collection_status = 'success'
+              AND previous.product_url = curr.product_url
+              AND previous.weight_g = curr.weight_g
+              AND previous.site_name = curr.site_name
+              AND previous.price_condition = curr.price_condition
+              AND previous.id <> curr.id
+            ORDER BY previous.collected_at DESC
+            LIMIT 1
+          ) AS prev ON true
+          WHERE curr.run_id = '${var.RUN_ID}'::uuid
+        ) AS compared
+      threshold:
+        level: warn
+        must_be: 0
+
+columns:
+  - name: id
+    data_type: bigint
+  - name: run_id
+    data_type: uuid
+  - name: product_name
+    data_type: text
+  - name: brand
+    data_type: text
+  - name: variant
+    data_type: text
+  - name: weight_g
+    data_type: integer
+  - name: site_name
+    data_type: text
+  - name: product_url
+    data_type: text
+  - name: seller_name
+    data_type: text
+  - name: price
+    data_type: numeric
+    numeric_precision: 12
+    numeric_scale: 2
+  - name: currency
+    data_type: text
+  - name: price_condition
+    data_type: text
+  - name: list_price
+    data_type: numeric
+    numeric_precision: 12
+    numeric_scale: 2
+  - name: discount_percent
+    data_type: integer
+  - name: pix_price
+    data_type: numeric
+    numeric_precision: 12
+    numeric_scale: 2
+  - name: pix_discount_percent
+    data_type: integer
+  - name: subscription_reference_price
+    data_type: numeric
+    numeric_precision: 12
+    numeric_scale: 2
+  - name: subscription_extra_discount_percent
+    data_type: integer
+  - name: subscription_offer_text
+    data_type: text
+  - name: rating_value
+    data_type: numeric
+    numeric_precision: 3
+    numeric_scale: 1
+  - name: review_count
+    data_type: integer
+  - name: unit_quantity
+    data_type: integer
+  - name: collected_at
+    data_type: timestamp with time zone
+  - name: raw_price_text
+    data_type: text
+  - name: extraction_method
+    data_type: text
+  - name: parser_version
+    data_type: text
+  - name: evidence_path
+    data_type: text
+  - name: evidence_sha256
+    data_type: text
+  - name: collection_status
+    data_type: text
+    checks:
+      - invalid:
+          name: Estado de coleta conhecido
+          valid_values: ["success", "unavailable", "error"]
+  - name: quality_status
+    data_type: text
+    checks:
+      - invalid:
+          name: Estado de qualidade conhecido
+          valid_values: ["pending", "approved", "rejected"]
+  - name: error_message
+    data_type: text

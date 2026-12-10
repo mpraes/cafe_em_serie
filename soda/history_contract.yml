@@ -1,0 +1,30 @@
+# Perfil separado do histórico aprovado.
+# Não roda na coleta manual. A janela fica neste arquivo, não no Python:
+# altere must_be_less_than para a quantidade de horas esperada.
+# Nesta versão do Soda o limite nativo precisa ser um número, não uma variável.
+# A freshness é da oferta filtrada, não da tabela inteira.
+
+dataset: cafe_postgres/cofee_series/staging/coffee_price_history
+
+variables:
+  PRODUCT_URL:
+
+filter: "product_url = '${var.PRODUCT_URL}'"
+
+checks:
+  - row_count:
+      name: A oferta tem histórico aprovado
+      threshold:
+        must_be_greater_than: 0
+  - freshness:
+      name: A última observação aprovada desta oferta está dentro da janela
+      column: collected_at
+      threshold:
+        unit: hour
+        must_be_less_than: 24
+
+columns:
+  - name: collected_at
+    data_type: timestamp with time zone
+  - name: product_url
+    data_type: text

@@ -1,0 +1,8 @@
+type: postgres
+name: cafe_postgres
+connection:
+  host: ${env.PSQL_HOST}
+  port: ${env.PSQL_PORT}
+  database: ${env.PSQL_DB}
+  user: ${env.PSQL_USER}
+  password: ${env.PSQL_PASSWORD}
